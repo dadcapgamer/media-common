@@ -1,0 +1,14 @@
+# build output
+/build/
+/build-*/
+*.cfg.log
+*.vpk
+*.self
+*.suprx
+# macOS
+.DS_Store
+# local tooling (AI skills, design-review notes)
+.claude/
+.impeccable/
+skills-lock.json
+/tools/build/
