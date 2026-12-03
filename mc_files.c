@@ -85,6 +85,12 @@ bool mc_is_dir(const char *p) { SceIoStat s; return sceIoGetstat(p, &s) >= 0 && 
 bool mc_exists(const char *p) { SceIoStat s; return sceIoGetstat(p, &s) >= 0; }
 long long mc_file_size(const char *p) { SceIoStat s; return sceIoGetstat(p, &s) >= 0 ? (long long)s.st_size : -1; }
 long long mc_file_mtime(const char *p) { SceIoStat s; return sceIoGetstat(p, &s) >= 0 ? dt_num(&s.st_mtime) : 0; }
+bool mc_file_info(const char *p, long long *size, long long *mtime) {
+    SceIoStat s;
+    if (sceIoGetstat(p, &s) < 0) { *size = -1; *mtime = 0; return false; }
+    *size = (long long)s.st_size; *mtime = dt_num(&s.st_mtime);
+    return true;
+}
 static bool mk(const char *p) { return sceIoMkdir(p, 0777) >= 0 || mc_is_dir(p); }
 static bool mv(const char *a, const char *b) { sceIoRemove(b); return sceIoRename(a, b) >= 0; }
 #else
@@ -92,6 +98,12 @@ bool mc_is_dir(const char *p) { struct stat s; return stat(p, &s) == 0 && S_ISDI
 bool mc_exists(const char *p) { struct stat s; return stat(p, &s) == 0; }
 long long mc_file_size(const char *p) { struct stat s; return stat(p, &s) == 0 ? (long long)s.st_size : -1; }
 long long mc_file_mtime(const char *p) { struct stat s; return stat(p, &s) == 0 ? (long long)s.st_mtime : 0; }
+bool mc_file_info(const char *p, long long *size, long long *mtime) {
+    struct stat s;
+    if (stat(p, &s) != 0) { *size = -1; *mtime = 0; return false; }
+    *size = (long long)s.st_size; *mtime = (long long)s.st_mtime;
+    return true;
+}
 static bool mk(const char *p) { return mkdir(p, 0777) == 0 || mc_is_dir(p); }
 static bool mv(const char *a, const char *b) { return rename(a, b) == 0; }
 #endif
@@ -109,6 +121,35 @@ bool mc_mkdirs(const char *p) {
     return mk(b);
 }
 
+#ifdef __vita__
+/* One sceIo call per file: newlib's buffered stdio moves data through the card ~1 KB at a time,
+ * several times slower for the 100 KB cache files the apps read and write. */
+char *mc_read_file(const char *p, size_t *len, size_t max) {
+    SceUID fd = sceIoOpen(p, SCE_O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    SceOff n = sceIoLseek(fd, 0, SCE_SEEK_END);
+    char *b = NULL;
+    if (n >= 0 && !(max && (size_t)n > max) && sceIoLseek(fd, 0, SCE_SEEK_SET) == 0 && (b = malloc((size_t)n + 1))) {
+        size_t got = 0;
+        while (got < (size_t)n) { int r = sceIoRead(fd, b + got, (SceSize)((size_t)n - got)); if (r <= 0) break; got += (size_t)r; }
+        if (got != (size_t)n) { free(b); b = NULL; }
+    }
+    sceIoClose(fd);
+    if (b) { b[n] = 0; if (len) *len = (size_t)n; }
+    return b;
+}
+
+bool mc_write_file(const char *p, const void *d, size_t n) {
+    char tmp[MC_PATH + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    SceUID fd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return false;
+    size_t put = 0;
+    while (put < n) { int r = sceIoWrite(fd, (const char *)d + put, (SceSize)(n - put)); if (r <= 0) break; put += (size_t)r; }
+    bool ok = sceIoClose(fd) >= 0 && put == n;
+    return ok && mv(tmp, p);
+}
+#else
 char *mc_read_file(const char *p, size_t *len, size_t max) {
     FILE *f = fopen(p, "rb");
     if (!f) return NULL;
@@ -132,6 +173,7 @@ bool mc_write_file(const char *p, const void *d, size_t n) {
     ok = fclose(f) == 0 && ok;
     return ok && mv(tmp, p);
 }
+#endif
 
 uint32_t mc_hash(const char *s) {
     uint32_t h = 2166136261u;

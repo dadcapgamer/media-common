@@ -28,6 +28,7 @@ bool        mc_is_dir(const char *p);
 bool        mc_exists(const char *p);
 long long   mc_file_size(const char *p);
 long long   mc_file_mtime(const char *p);
+bool        mc_file_info(const char *p, long long *size, long long *mtime);   /* both from one stat */
 bool        mc_mkdirs(const char *p);
 int         mc_natcmp(const char *a, const char *b);          /* natural order, case-insensitive */
 int         mc_strcasecmp(const char *a, const char *b);
@@ -86,18 +87,29 @@ uint8_t *mc_tags_art(const char *path, long long off, int len);
  * result in mc_art_pump(). Least recently drawn images are freed past `capacity`. The most
  * recently requested key loads first, so whatever is on screen now wins. */
 typedef uint8_t *(*McArtLoadFn)(const char *key, void *user, int *w, int *h);
+/* A loader that can't produce the image yet (it's being made elsewhere) returns NULL with
+ * *w = -1: the key shows its placeholder, isn't counted missing, and loads again after
+ * mc_art_refresh(key). */
 void           mc_art_set_workers(int n);      /* before init: loader threads (default 1, max 2);
                                                 * more than one only if the loader is thread-safe */
 void           mc_art_init(McArtLoadFn fn, void *user, int capacity);
 void           mc_art_shutdown(void);
 const AsImage *mc_art_get(const char *key);   /* NULL while loading or when there is no art */
+/* mc_art_get, plus how much of its fade-in is left (1 = just arrived, 0 = settled): pass it to
+ * AsArt.fade_in so art eases in over its placeholder instead of popping. */
+const AsImage *mc_art_get_fade(const char *key, float *fade_in);
 bool           mc_art_missing(const char *key);   /* the loader ran and found nothing */
+bool           mc_art_on_screen(const char *key); /* asked for in the last couple of frames */
 void           mc_art_pump(void);              /* once per frame, main thread */
 void           mc_art_pause(bool paused);      /* hold the worker (e.g. while a video plays);
                                                 * pausing waits for a load in progress to end */
 bool           mc_art_paused(void);            /* for loaders: give up early, the result is retried */
-/* Background work for when nothing on screen is waiting (e.g. filling a disk cache): the
- * workers call fn one unit at a time while idle; it returns false once there's nothing left.
+void           mc_art_refresh(const char *key);   /* load a deferred (or missing) key again */
+/* Hands over pixels made elsewhere for a key that's waiting (deferred or queued): it shows on
+ * the next pump without a load. px is copied; false if the key isn't waiting. */
+bool           mc_art_put(const char *key, const uint8_t *px, int w, int h);
+/* Background work for when nothing on screen is waiting (e.g. filling a disk cache): one
+ * worker at a time calls fn, one unit per call, while idle; it returns false once there's nothing left.
  * Call again (with the same fn) when there's new work. */
 typedef bool (*McArtIdleFn)(void *user);
 void           mc_art_idle(McArtIdleFn fn, void *user);

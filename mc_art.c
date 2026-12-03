@@ -18,6 +18,9 @@ typedef struct {
     uint8_t *px;
     int w, h;
     AsImage *img;
+    uint32_t shown;       /* frame its texture was uploaded, for the fade-in */
+    bool later;           /* the loader deferred it (see mc_art_refresh): not missing */
+    bool again;           /* refreshed while loading: load once more */
 } Slot;
 
 static Slot *g_slot;
@@ -33,6 +36,7 @@ static volatile int g_run, g_paused, g_busy;
 static McArtIdleFn g_idle;
 static void *g_idle_user;
 static volatile int g_idle_more;   /* the idle function still has work */
+static int g_idle_on;              /* a worker is in the idle function: one at a time */
 static uint32_t g_frame, g_ask;
 static unsigned g_st_new, g_st_evict, g_st_upload, g_st_slow;   /* for mc_art_stats */
 
@@ -68,14 +72,16 @@ static int worker(void *arg) {
         if (!g_paused)
             for (int i = 0; i < g_cap; i++)
                 if (g_slot[i].state == S_QUEUED && (!pick || g_slot[i].asked > pick->asked)) pick = &g_slot[i];
-        if (!pick && !g_paused && g_idle && g_idle_more) {
+        if (!pick && !g_paused && g_idle && g_idle_more && !g_idle_on) {
             /* nothing on screen is waiting: one unit of background work, then look again */
             McArtIdleFn fn = g_idle;
             void *u = g_idle_user;
             g_busy++;
+            g_idle_on = 1;
             SDL_UnlockMutex(g_mu);
             bool more = fn(u);
             SDL_LockMutex(g_mu);
+            g_idle_on = 0;
             g_busy--;
             if (!more) g_idle_more = 0;
             SDL_CondBroadcast(g_cv);
@@ -85,6 +91,7 @@ static int worker(void *arg) {
         char key[MC_PATH + 8];
         memcpy(key, pick->key, sizeof key);
         pick->state = S_LOADING;
+        pick->again = false;
         g_busy++;
         SDL_UnlockMutex(g_mu);
         int w = 0, h = 0;
@@ -96,6 +103,12 @@ static int worker(void *arg) {
         SDL_CondBroadcast(g_cv);   /* mc_art_pause may be waiting for us */
         if (pick->state == S_LOADING && !strcmp(pick->key, key) && !px && g_paused) {
             pick->state = S_QUEUED;   /* cut short by a pause: try again afterwards */
+        } else if (pick->state == S_LOADING && !strcmp(pick->key, key) && !px && w < 0) {
+            /* deferred: the app calls mc_art_refresh when it's ready (if it already did while we
+             * worked, the image may be there now: try again straight away) */
+            if (pick->again) { pick->state = S_QUEUED; pick->asked = ++g_ask; }
+            else { pick->state = S_DONE; pick->later = true; }
+            pick->again = false;
         } else if (pick->state == S_LOADING && !strcmp(pick->key, key)) {
             pick->px = px; pick->w = w; pick->h = h;
             pick->state = S_READY;
@@ -169,10 +182,14 @@ static Slot *lookup(const char *key, bool create) {
     snprintf(victim->key, sizeof victim->key, "%s", key);
     victim->hash = h;
     victim->state = S_QUEUED;
+    victim->later = false;
     return victim;
 }
 
-const AsImage *mc_art_get(const char *key) {
+#define FADE_FRAMES 10   /* about 170 ms at 60 fps */
+
+const AsImage *mc_art_get_fade(const char *key, float *fade_in) {
+    if (fade_in) *fade_in = 0;
     if (!g_slot || !key || !key[0]) return NULL;
     SDL_LockMutex(g_mu);
     Slot *s = lookup(key, true);
@@ -181,16 +198,20 @@ const AsImage *mc_art_get(const char *key) {
         s->used = g_frame;
         if (s->state == S_QUEUED) { s->asked = ++g_ask; SDL_CondBroadcast(g_cv); }
         img = s->img;
+        if (img && fade_in && g_frame - s->shown < FADE_FRAMES)
+            *fade_in = 1.f - (float)(g_frame - s->shown) / FADE_FRAMES;
     }
     SDL_UnlockMutex(g_mu);
     return img;
 }
 
+const AsImage *mc_art_get(const char *key) { return mc_art_get_fade(key, NULL); }
+
 bool mc_art_missing(const char *key) {
     if (!g_slot) return true;
     SDL_LockMutex(g_mu);
     Slot *s = lookup(key, false);
-    bool m = s && s->state == S_DONE && !s->img;
+    bool m = s && s->state == S_DONE && !s->img && !s->later;
     SDL_UnlockMutex(g_mu);
     return m;
 }
@@ -206,6 +227,7 @@ void mc_art_pump(void) {
         if (s->px && s->w > 0 && s->h > 0) {
             s->img = pool_take(s->px, s->w, s->h);
             if (!s->img) s->img = as_image_rgba(s->px, s->w, s->h);
+            s->shown = g_frame;
             uploads++;
             g_st_upload++;
         }
@@ -227,6 +249,47 @@ void mc_art_pause(bool p) {
 }
 
 bool mc_art_paused(void) { return g_paused; }
+
+bool mc_art_put(const char *key, const uint8_t *px, int w, int h) {
+    if (!g_slot || !key || !px || w <= 0 || h <= 0) return false;
+    SDL_LockMutex(g_mu);
+    Slot *s = lookup(key, false);
+    bool took = false;
+    if (s && (s->state == S_QUEUED || (s->state == S_DONE && !s->img))) {
+        uint8_t *copy = malloc((size_t)w * h * 4);
+        if (copy) {
+            memcpy(copy, px, (size_t)w * h * 4);
+            s->px = copy; s->w = w; s->h = h;
+            s->state = S_READY;
+            s->later = false;
+            took = true;
+        }
+    } else if (s && s->state == S_LOADING) s->again = true;   /* the loader will look again */
+    SDL_UnlockMutex(g_mu);
+    return took;
+}
+
+bool mc_art_on_screen(const char *key) {
+    if (!g_slot || !key) return false;
+    SDL_LockMutex(g_mu);
+    Slot *s = lookup(key, false);
+    bool on = s && s->used + 2 >= g_frame;
+    SDL_UnlockMutex(g_mu);
+    return on;
+}
+
+void mc_art_refresh(const char *key) {
+    if (!g_slot || !key) return;
+    SDL_LockMutex(g_mu);
+    Slot *s = lookup(key, false);
+    if (s && s->state == S_DONE && !s->img) {
+        s->state = S_QUEUED;
+        s->later = false;
+        s->asked = ++g_ask;
+        SDL_CondBroadcast(g_cv);
+    } else if (s && s->state == S_LOADING) s->again = true;
+    SDL_UnlockMutex(g_mu);
+}
 
 void mc_art_clear(void) {
     if (!g_slot) return;
