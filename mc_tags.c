@@ -365,11 +365,43 @@ done:
 }
 
 /* ------------------------------------------------------------------ MP4 */
-static void mp4_item(FILE *f, McTags *t, const uint8_t *name, long long off, long long end) {
+/* Films run past 2 GB, and the C library's fseek / ftell are 32-bit here, so a moov at the end of
+ * a big file (common) was out of reach: MP4 atoms are read with the system's 64-bit file calls. */
+#if defined(__vita__)
+#include <psp2/io/fcntl.h>
+static int raw_open(const char *p) { int fd = sceIoOpen(p, SCE_O_RDONLY, 0); return fd < 0 ? -1 : fd; }
+static void raw_close(int fd) { sceIoClose(fd); }
+static long long raw_size(int fd) { return (long long)sceIoLseek(fd, 0, SCE_SEEK_END); }
+static bool raw_seek(int fd, long long off) { return (long long)sceIoLseek(fd, (SceOff)off, SCE_SEEK_SET) == off; }
+static int raw_rd(int fd, void *b, size_t n) { return sceIoRead(fd, b, (SceSize)n); }
+#elif defined(__psp__)
+#include <pspiofilemgr.h>
+static int raw_open(const char *p) { int fd = sceIoOpen(p, PSP_O_RDONLY, 0); return fd < 0 ? -1 : fd; }
+static void raw_close(int fd) { sceIoClose(fd); }
+static long long raw_size(int fd) { return (long long)sceIoLseek(fd, 0, PSP_SEEK_END); }
+static bool raw_seek(int fd, long long off) { return (long long)sceIoLseek(fd, (SceOff)off, PSP_SEEK_SET) == off; }
+static int raw_rd(int fd, void *b, size_t n) { return sceIoRead(fd, b, (SceSize)n); }
+#else
+#include <fcntl.h>
+#include <unistd.h>
+static int raw_open(const char *p) { return open(p, O_RDONLY); }
+static void raw_close(int fd) { close(fd); }
+static long long raw_size(int fd) { return (long long)lseek(fd, 0, SEEK_END); }
+static bool raw_seek(int fd, long long off) { return (long long)lseek(fd, (off_t)off, SEEK_SET) == off; }
+static int raw_rd(int fd, void *b, size_t n) { return (int)read(fd, b, n); }
+#endif
+/* n bytes at off; how many arrived */
+static size_t raw_read(int fd, long long off, void *b, size_t n) {
+    if (!raw_seek(fd, off)) return 0;
+    size_t got = 0;
+    while (got < n) { int r = raw_rd(fd, (uint8_t *)b + got, n - got); if (r <= 0) break; got += (size_t)r; }
+    return got;
+}
+
+static void mp4_item(int fd, McTags *t, const uint8_t *name, long long off, long long end) {
     while (off + 16 <= end) {   /* children: "data" atoms */
         uint8_t h[16];
-        fseek(f, (long)off, SEEK_SET);
-        if (fread(h, 1, 16, f) != 16) return;
+        if (raw_read(fd, off, h, 16) != 16) return;
         uint32_t sz = be32(h);
         if (sz < 16 || off + sz > end) return;
         if (!memcmp(h + 4, "data", 4)) {
@@ -380,7 +412,7 @@ static void mp4_item(FILE *f, McTags *t, const uint8_t *name, long long off, lon
                 if (!t->art_len) { t->art_off = doff; t->art_len = (int)dl; }
             } else if (!memcmp(name, "trkn", 4) || !memcmp(name, "disk", 4)) {
                 uint8_t d[6];
-                if (dl >= 6 && fread(d, 1, 6, f) == 6) {
+                if (dl >= 6 && raw_read(fd, doff, d, 6) == 6) {
                     int v = d[2] << 8 | d[3];
                     if (name[0] == 't') { if (!t->track) t->track = v; }
                     else if (!t->disc) t->disc = v;
@@ -388,7 +420,7 @@ static void mp4_item(FILE *f, McTags *t, const uint8_t *name, long long off, lon
             } else if (type == 1 && dl < 1024) {
                 uint8_t d[1024];
                 char v[256];
-                if (fread(d, 1, dl, f) == dl) {
+                if (raw_read(fd, doff, d, dl) == dl) {
                     to_utf8(d, dl, 3, v, sizeof v);
                     if (!memcmp(name, "\xA9nam", 4)) set_if_empty(t->title, sizeof t->title, v);
                     else if (!memcmp(name, "\xA9" "ART", 4)) set_if_empty(t->artist, sizeof t->artist, v);
@@ -404,15 +436,14 @@ static void mp4_item(FILE *f, McTags *t, const uint8_t *name, long long off, lon
     }
 }
 
-static bool mp4_walk(FILE *f, McTags *t, long long off, long long end, int depth, bool *any) {
+static bool mp4_walk(int fd, McTags *t, long long off, long long end, int depth, bool *any) {
     for (int guard = 0; off + 8 <= end && guard < 4096; guard++) {
         uint8_t h[16];
-        fseek(f, (long)off, SEEK_SET);
-        if (fread(h, 1, 8, f) != 8) return false;
+        if (raw_read(fd, off, h, 8) != 8) return false;
         long long sz = be32(h);
         int hl = 8;
         if (sz == 1) {
-            if (fread(h + 8, 1, 8, f) != 8) return false;
+            if (raw_read(fd, off + 8, h + 8, 8) != 8) return false;
             sz = (long long)be32(h + 8) << 32 | be32(h + 12);
             hl = 16;
         } else if (sz == 0) sz = end - off;
@@ -420,12 +451,12 @@ static bool mp4_walk(FILE *f, McTags *t, long long off, long long end, int depth
         const uint8_t *ty = h + 4;
         if (depth == 0 && !memcmp(ty, "ftyp", 4)) *any = true;
         if (!memcmp(ty, "moov", 4) || !memcmp(ty, "udta", 4) || !memcmp(ty, "ilst", 4))
-            mp4_walk(f, t, off + hl, off + sz, depth + 1, any);
+            mp4_walk(fd, t, off + hl, off + sz, depth + 1, any);
         else if (!memcmp(ty, "meta", 4))
-            mp4_walk(f, t, off + hl + 4, off + sz, depth + 1, any);   /* full box: skip version/flags */
+            mp4_walk(fd, t, off + hl + 4, off + sz, depth + 1, any);   /* full box: skip version/flags */
         else if (!memcmp(ty, "mvhd", 4)) {
             uint8_t m[32];
-            if (fread(m, 1, 32, f) >= 20) {
+            if (raw_read(fd, off + hl, m, 32) >= 20) {
                 uint32_t scale;
                 uint64_t dur;
                 if (m[0] == 1) { scale = be32(m + 20); dur = (uint64_t)be32(m + 24) << 32 | be32(m + 28); }
@@ -435,7 +466,7 @@ static bool mp4_walk(FILE *f, McTags *t, long long off, long long end, int depth
         } else if (depth >= 3) {   /* an ilst item */
             uint8_t name[4];
             memcpy(name, ty, 4);
-            mp4_item(f, t, name, off + hl, off + sz);
+            mp4_item(fd, t, name, off + hl, off + sz);
             *any = true;
         }
         off += sz;
@@ -452,11 +483,13 @@ bool mc_tags_read(const char *path, McTags *t) {
     size_t got = fread(m, 1, 12, f);
     bool found = false;
     if (got >= 8 && !memcmp(m + 4, "ftyp", 4)) {
-        fseek(f, 0, SEEK_END);
-        long long end = ftell(f);
-        bool any = false;
-        mp4_walk(f, t, 0, end, 0, &any);
-        found = any;
+        int fd = raw_open(path);
+        if (fd >= 0) {
+            bool any = false;
+            mp4_walk(fd, t, 0, raw_size(fd), 0, &any);
+            found = any;
+            raw_close(fd);
+        }
     } else if (got >= 4 && !memcmp(m, "OggS", 4)) {
         found = ogg(f, t);
     } else {
@@ -471,13 +504,18 @@ bool mc_tags_read(const char *path, McTags *t) {
 
 uint8_t *mc_tags_art(const char *path, long long off, int len) {
     if (len <= 0 || len > 16 * 1024 * 1024) return NULL;
+    if (off > 0) {   /* anywhere in the file, past 2 GB too */
+        int fd = raw_open(path);
+        if (fd < 0) return NULL;
+        uint8_t *b = malloc((size_t)len);
+        if (b && raw_read(fd, off, b, (size_t)len) != (size_t)len) { free(b); b = NULL; }
+        raw_close(fd);
+        return b;
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     uint8_t *b = NULL;
-    if (off > 0) {
-        b = malloc((size_t)len);
-        if (b && (fseek(f, (long)off, SEEK_SET) != 0 || fread(b, 1, (size_t)len, f) != (size_t)len)) { free(b); b = NULL; }
-    } else {
+    {
         int n = 0;
         id3v2(f, NULL, &b, &n);
     }
