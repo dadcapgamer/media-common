@@ -1,6 +1,6 @@
 # media-common
 
-Shared code for the Astro media apps: Mixtape (music) and Cutscene (video). Plain C11 on top of
+Shared code for the [Astro](https://github.com/dadcapgamer/astro) media apps: [Mixtape](https://github.com/dadcapgamer/Mixtape) (music) and [Cutscene](https://github.com/dadcapgamer/Cutscene) (video). Plain C11 on top of
 Astro and SDL2; it builds for the Vita and for the desktop.
 
 | Part | What it does |
